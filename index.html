@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Camera Ahead</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#10231f;color:#fff;font:17px/1.35 -apple-system,system-ui,sans-serif}
+header{padding:calc(14px + env(safe-area-inset-top)) 18px 14px;display:flex;gap:16px;align-items:center;min-height:128px}
+header.near{background:#f2b600;color:#141200}header.over{background:#c81e1e;color:#fff}
+#speed{font-size:60px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;min-width:112px;text-align:center}
+#speed+span{display:block;text-align:center;font-size:14px}
+#title{font-size:24px;font-weight:700;line-height:1.15;margin:0}#sub{margin:4px 0 0}
+#map{flex:1;min-height:0;background:#24413a}
+footer{padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+button{flex:1 1 auto;min-height:48px;padding:0 14px;border:0;border-radius:10px;font:600 16px system-ui;background:#2f554c;color:#fff}
+#start{background:#fff;color:#10231f}button:focus-visible{outline:3px solid #f2b600;outline-offset:2px}
+#info{font-size:14px;margin:8px 0 0}
+[hidden]{display:none!important}
+#bar{height:8px;background:#0a1714}#bar i{display:block;height:100%;width:0;background:#fff}
+#wrap{flex:1;min-height:0;position:relative;display:flex}
+#back{position:absolute;right:12px;bottom:28px;z-index:900;box-shadow:0 2px 8px #0006}
+.pin{display:grid;place-items:center;border-radius:50%;background:#fff;color:#111;border:5px solid #d3131a;font:700 14px system-ui}
+.pin.red{background:#222;color:#fff}.pin.police{background:#1769e0;color:#fff;border-color:#fff}
+.car svg{display:block;filter:drop-shadow(0 1px 3px #0008)}
+.leaflet-popup-content button{margin-top:8px}
+@media(prefers-color-scheme:dark){.leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9)}}
+</style></head><body>
+<header id="top"><div><div id="speed">0</div><span>km/h</span></div>
+<div role="status"><p id="title">Tap Start before you drive</p><p id="sub">Keep this page open with the screen on.</p></div></header>
+<div id="bar"><i></i></div>
+<div id="wrap"><div id="map"></div><button id="back" hidden>Follow me</button></div>
+<footer><div class="row"><button id="start">Start</button><button id="cam">Mark camera</button><button id="police">Mark police</button><button id="sound" aria-pressed="true">Sound on</button><button id="demo">Test drive</button></div>
+<p id="info">Marks are for passengers, and stay on this phone.</p></footer>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+{
+const $=i=>document.getElementById(i), RAD=Math.PI/180;
+// shortcut: free community server, personal use only. Host your own camera file before giving this to other people.
+const API='https://overpass.private.coffee/api/interpreter';
+const WEEK=7*864e5, HOUR=36e5;
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+
+const AU=[-44,112,-10,154], inAU=p=>p.lat>AU[0]&&p.lat<AU[2]&&p.lon>AU[1]&&p.lon<AU[3];
+const NAMES={traffic_signals:'Red light camera',mobile_phone:'Phone camera'};
+// Turns the OpenStreetMap reply into one entry per camera.
+function parse(els){
+  const nodes={},cams={};
+  for(const e of els)if(e.type==='node'&&!nodes[e.id]?.tags)nodes[e.id]=e;
+  const limit=t=>parseInt(t?.maxspeed)||null;
+  for(const n of Object.values(nodes))if(n.tags?.highway==='speed_camera')cams[n.id]={id:n.id,lat:n.lat,lon:n.lon,limit:limit(n.tags),kind:'Speed camera'};
+  for(const e of els){if(e.type!=='relation')continue;
+    const pick=role=>e.members.filter(m=>m.type==='node'&&m.role===role&&nodes[m.ref]).map(m=>nodes[m.ref]);
+    const devices=pick('device'),speed=['maxspeed','average_speed'].includes(e.tags.enforcement);
+    // A zone with no camera point still starts somewhere, so warn at its start.
+    for(const n of devices.length?devices:pick('from')){
+      const old=cams[n.id];
+      if(old)old.limit??=limit(e.tags);
+      else cams[n.id]={id:n.id,lat:n.lat,lon:n.lon,limit:limit(e.tags),kind:speed?(devices.length?'Speed camera':'Speed camera zone'):NAMES[e.tags.enforcement]};
+    }}
+  return Object.values(cams);
+}
+
+function metres(a,b){const x=Math.sin((b.lat-a.lat)*RAD/2)**2+Math.cos(a.lat*RAD)*Math.cos(b.lat*RAD)*Math.sin((b.lon-a.lon)*RAD/2)**2;return 12742000*Math.asin(Math.min(1,Math.sqrt(x)))}
+function bearing(a,b){const d=(b.lon-a.lon)*RAD,p=a.lat*RAD,q=b.lat*RAD;return(Math.atan2(Math.sin(d)*Math.cos(q),Math.cos(p)*Math.sin(q)-Math.sin(p)*Math.cos(q)*Math.cos(d))/RAD+360)%360}
+const off=(me,c)=>Math.abs((bearing(me,c)-me.heading+540)%360-180);
+// Closest camera within about 20 seconds' drive (300 m to 700 m), and in front of the car when the heading is known.
+function ahead(me,cams){const reach=Math.min(700,Math.max(300,me.speed*20));
+  return cams.map(c=>({...c,dist:metres(me,c)})).filter(c=>c.dist<=reach&&(me.heading==null||off(me,c)<=45)).sort((a,b)=>a.dist-b.dist)[0]}
+
+let list=load('cams2',null), marks=load('marks',[]), me=null, watch=null, demo=null, busy=false, retryAt=0, error='', wake=null;
+const said=new Set();
+const live=()=>marks.filter(m=>m.kind!=='Police'||Date.now()-m.at<HOUR);
+const all=()=>demo?demo.cams:[...(list?.cams||[]),...live()];
+
+let map=null,dot,pins;
+if(window.L){map=L.map('map',{zoomControl:false}).setView([-33.87,151.21],16);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(map);
+  pins=L.layerGroup().addTo(map);
+  dot=L.marker([0,0],{interactive:false,zIndexOffset:999,icon:L.divIcon({className:'car',iconSize:[44,44],html:'<svg viewBox="0 0 44 44"><path d="M22 4 38 39 22 31 6 39Z" fill="#1769e0" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></svg>'})});
+  map.on('dragstart',()=>{follow=false;$('back').hidden=false});map.on('moveend',drawPins)}
+let follow=true;
+$('back').onclick=()=>{follow=true;$('back').hidden=true;if(me)map.setView([me.lat,me.lon],16)};
+function drawPins(){if(!map||map._popup?.isOpen())return;pins.clearLayers();
+  if(map.getZoom()<9)return; // thousands of pins would stall a phone
+  const view=map.getBounds().pad(.2);
+  for(const c of all()){if(!view.contains([c.lat,c.lon]))continue;
+    const el=document.createElement('div');el.textContent=c.limit??({'Red light camera':'R',Police:'P'}[c.kind]||'C');
+    const pop=document.createElement('div');pop.textContent=c.kind+(c.limit?`, limit ${c.limit}`:'');
+    if(String(c.id).startsWith('m')){const b=document.createElement('button');b.textContent='Remove';b.onclick=()=>{marks=marks.filter(m=>m.id!==c.id);save('marks',marks);map.closePopup();drawPins();update()};pop.append(document.createElement('br'),b)}
+    L.marker([c.lat,c.lon],{title:c.kind,icon:L.divIcon({className:'pin'+(c.kind==='Police'?' police':c.kind==='Red light camera'?' red':''),iconSize:[38,38],html:el})}).bindPopup(pop).addTo(pins)}}
+
+let sound=load('sound',true);
+function speak(t){if(!sound||!window.speechSynthesis)return;const u=new SpeechSynthesisUtterance(t);u.lang='en-AU';speechSynthesis.speak(u)}
+function info(){$('info').textContent=error||(list?`${list.cams.length.toLocaleString('en-AU')} mapped cameras ${list.au?'across Australia':'within about 200 km'}, saved on this phone ${new Date(list.at).toLocaleDateString('en-AU')}. Data © OpenStreetMap contributors. Some cameras will be missing.`:'Marks are for passengers, and stay on this phone.')}
+
+async function refresh(){
+  if(demo||busy||Date.now()<retryAt)return;
+  if(list&&Date.now()-list.at<WEEK&&(list.au?inAU(me):metres(me,list)<100000))return;
+  busy=true;const au=inAU(me),at={lat:me.lat,lon:me.lon,au},la=2,lo=2/Math.max(.2,Math.cos(me.lat*RAD));
+  const box=au?AU:[me.lat-la,me.lon-lo,me.lat+la,me.lon+lo].map(n=>n.toFixed(1));
+  const q=`[out:json][timeout:120][bbox:${box}];node[highway=speed_camera];out;rel[type=enforcement][enforcement~"^(maxspeed|average_speed|traffic_signals|mobile_phone)$"];out;node(r);out skel;`;
+  try{
+    const r=await fetch(API,{method:'POST',body:new URLSearchParams({data:q})});
+    if(!r.ok)throw Error(r.status);
+    const j=await r.json();if(j.remark)throw Error(j.remark); // a remark means the server gave up part way
+    list={...at,at:Date.now(),cams:parse(j.elements)};
+    save('cams2',list);error='';
+  }catch(e){retryAt=Date.now()+60000;error=list?'Could not update the camera list. Using the old one, so nearby cameras may be missing.':'Could not load the camera list. Trying again in a minute.'}
+  busy=false;drawPins();update();
+}
+
+function update(){
+  info();if(!me)return;
+  const kmh=Math.round(me.speed*3.6),c=ahead(me,all());
+  $('speed').textContent=kmh;
+  $('top').className=c?(c.limit&&kmh>c.limit?'over':'near'):'';
+  document.querySelector('#bar i').style.width=c?Math.max(0,100-c.dist/7)+'%':'0';
+  if(c){const m=Math.max(10,Math.round(c.dist/50)*50);
+    $('title').textContent=`${c.kind} ahead`;$('sub').textContent=`${m} metres`+(c.limit?`, limit ${c.limit}`:'');
+    if(me.speed>3&&!said.has(c.id)){said.add(c.id);speak(`${c.kind} ahead, ${m} metres.`+(c.limit?` Limit ${c.limit}.`:'')+(c.limit&&kmh>c.limit?' Slow down.':''))}
+  }else if(!list&&!demo){$('title').textContent=busy?'Loading cameras':'No camera list';$('sub').textContent='Camera alerts are not working yet.'}
+  else{
+    const far=me.heading==null?[]:all().map(k=>({k,d:metres(me,k)})).filter(x=>x.d<10000&&off(me,x.k)<=30).sort((a,b)=>a.d-b.d);
+    $('title').textContent=far[0]?`Next camera about ${(far[0].d/1000).toFixed(1)} km`:'No known camera ahead';
+    $('sub').textContent=far[0]?`${far[0].k.kind}, straight-line distance`:'Unmapped and mobile cameras will not show.'}
+  for(const k of all())if(said.has(k.id)&&metres(me,k)>1500)said.delete(k.id);
+}
+function fix(p){
+  const n={lat:p.latitude,lon:p.longitude,speed:p.speed,heading:p.heading,t:p.t};
+  const moved=me?metres(me,n):0,dt=me?(n.t-me.t)/1000:0;
+  if(n.speed==null||n.speed<0)n.speed=dt>0?Math.min(70,moved/dt):0;
+  if(n.heading==null||isNaN(n.heading)||n.heading<0)n.heading=moved>10&&n.speed>3?bearing(me,n):null;
+  if(n.speed<=3)n.heading=null;
+  me=n;if(map){dot.setLatLng([n.lat,n.lon]).addTo(map);dot.getElement()?.firstChild&&n.heading!=null&&(dot.getElement().firstChild.style.transform=`rotate(${n.heading}deg)`);if(follow)map.setView([n.lat,n.lon],map.getZoom(),{animate:false})}
+  refresh();update();
+}
+async function keepOn(){try{wake=await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&watch!=null)keepOn()});
+
+function stop(){if(watch!=null)navigator.geolocation.clearWatch(watch);watch=null;clearInterval(demo?.timer);demo=null;me=null;wake?.release?.();wake=null;said.clear();document.querySelector('#bar i').style.width='0';follow=true;$('back').hidden=true;
+  $('start').textContent='Start';$('demo').textContent='Test drive';$('top').className='';$('speed').textContent=0;$('title').textContent='Stopped';$('sub').textContent='Tap Start before you drive.';drawPins();info()}
+$('start').onclick=()=>{
+  if(watch!=null)return stop();
+  if(demo)stop();
+  if(!navigator.geolocation||!isSecureContext){$('title').textContent='Location is blocked here';$('sub').textContent='Put this page on an https website and open it in Safari. Test drive works anywhere.';return}
+  speak('Camera alerts on.');keepOn();$('start').textContent='Stop';$('title').textContent='Finding you';$('sub').textContent='Waiting for GPS.';
+  watch=navigator.geolocation.watchPosition(p=>{if(p.coords.accuracy<=100){const c=p.coords;fix({latitude:c.latitude,longitude:c.longitude,speed:c.speed,heading:c.heading,t:p.timestamp})}},
+    e=>{if(e.code===1){stop();$('title').textContent='Location is off';$('sub').textContent='Allow location for this website, then tap Start.'}
+      else{me=null;$('top').className='';$('title').textContent='GPS signal lost';$('sub').textContent='Camera alerts are paused.'}},
+    {enableHighAccuracy:true,maximumAge:1000,timeout:15000});
+};
+$('demo').onclick=()=>{
+  if(demo)return stop();
+  if(watch!=null)stop();
+  let lat=-33.875,t=0;speak('Test drive.');
+  demo={cams:[{id:'d',lat:-33.87,lon:151.21,limit:60,kind:'Speed camera'}]};$('demo').textContent='Stop test';drawPins();
+  const step=()=>{t+=1000;lat+=19/111195;if(lat>-33.867)return stop();fix({latitude:lat,longitude:151.21,speed:19,heading:0,t})};
+  step();if(demo)demo.timer=setInterval(step,500);$('info').textContent='Test drive with a pretend camera.';
+};
+const mark=kind=>()=>{if(!me||demo){$('info').textContent='Tap Start first, then mark your spot.';return}
+  marks=[...live(),{id:'m'+Date.now(),lat:me.lat,lon:me.lon,kind,at:Date.now()}];said.add(marks.at(-1).id);save('marks',marks);drawPins();$('info').textContent=kind==='Police'?'Police marked here for one hour, on this phone only.':'Camera marked here, on this phone only.'};
+const showSound=()=>{$('sound').textContent=sound?'Sound on':'Sound off';$('sound').setAttribute('aria-pressed',sound)};
+$('sound').onclick=()=>{sound=!sound;save('sound',sound);showSound();if(sound)speak('Sound on.');else window.speechSynthesis?.cancel()};showSound();
+$('cam').onclick=mark('Camera');$('police').onclick=mark('Police');
+drawPins();info();
+}
+</script></body></html>
